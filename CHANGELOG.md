@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+# [9.7.0](https://github.com/SocialGouv/ultra11y/compare/v9.6.6...v9.7.0) (2026-11-30)
+
+
+### Features
+
+* **review:** adjudicate only what a pull request changes (verify --manual --since) ([#240](https://github.com/SocialGouv/ultra11y/issues/240)) ([a3823fa](https://github.com/SocialGouv/ultra11y/commit/a3823fa287a448a588c9b00419776d02785ca3a5))
+
 ## [9.6.6](https://github.com/SocialGouv/ultra11y/compare/v9.6.5...v9.6.6) (2026-11-25)
 
 
