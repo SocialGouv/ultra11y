@@ -133,12 +133,44 @@ Pour chaque constat (`--json` donne le `criteriaId` / `criteriaIds` RGAA, sa cor
   livrer du HTML cassé (faux négatifs) — dites-le explicitement quand le changement touche de tels
   composants, et recommandez une vérification sur le DOM rendu (`scan`, ou la chaîne de capture
   d’`ultra11y`).
-- **Les critères de jugement sont à arbitrer par l’agent IA** : pertinence du texte des
-  alternatives, intitulé des liens en contexte, étiquette visible vs nom accessible, logique
-  clavier/focus du composant modifié (lisez le source complet du composant, pas seulement la
-  ligne signalée), en consignant une raison pour chaque décision.
 - Réfuter un constat exige une **preuve citée** (le code qui le dément) ; écarter des constats en
   silence est interdit.
+
+**Les critères de jugement passent par le cycle d’arbitrage, restreint au diff** — pas par un
+avis en prose libre. Pertinence du texte des alternatives, intitulé des liens en contexte,
+étiquette visible vs nom accessible, logique clavier/focus du composant modifié : l’agent IA les
+tranche dans la liste de travail du moteur, sous le même garde-fou qu’un audit complet, mais
+seulement pour ce que le changement peut toucher :
+
+```
+node scripts/ultra11y.mjs audit <the PR's globs> --graph --standard rgaa --json --out .ultra11y/review
+node scripts/ultra11y.mjs verify --manual --in .ultra11y/review/audit-latest.json --standard rgaa --since origin/main --out .ultra11y/review
+# fill .ultra11y/review/ADJUDICATE.verdicts.json (one brief per criterion in .ultra11y/review/adjudicate/)
+node scripts/ultra11y.mjs verify --apply .ultra11y/review/ADJUDICATE.verdicts.json --in .ultra11y/review/audit-latest.json --out .ultra11y/review
+```
+
+1. **`verify --manual --since <ref>`** ne moissonne que les fichiers modifiés, les captures
+   qu’ils ont rendues et les instantanés des pages qu’ils atteignent, et n’offre que les critères
+   qui y ont des preuves — un critère que le diff ne touche pas n’est pas proposé (rien à payer
+   pour deviner un « NA »). Si l’audit a lui-même été lancé avec `--since`, le diff qu’il a
+   enregistré est repris sans répéter la ref. `--criteria 1.1,11.2` et `--pages <ids>`
+   resserrent encore. Une liste vide (`count: 0`) veut dire que le changement ne touche aucune
+   interface auditée : dites-le, ne jugez rien.
+2. **L’agent remplit la liste** : pour chaque critère, lisez son brief
+   (`adjudicate/<critère>.md`, puis une fois `ADJUDICATE.contract.md`) et le source complet du
+   composant (pas seulement la ligne signalée), puis écrivez le verdict dans
+   `ADJUDICATE.verdicts.json` — C avec justification et citations (pré-remplies : gardez celles
+   que vous avez vérifiées), NC avec un constat ancré et son `normativeRef`, ou `manual` avec
+   `needs-rendered-dom` (→ risque résiduel de rendu, §1b) ou `undecidable`.
+3. **`verify --apply`** replie les verdicts dans l’audit, fail-closed : la portée est enregistrée
+   dans la liste, si bien que les preuves sont re-dérivées sur le même diff et que les citations
+   s’ancrent ; un verdict non étayé est refusé et le critère reste « à évaluer » — nommez-le
+   ainsi dans le rapport, jamais comme conforme.
+
+À côté de la liste, `review.json` porte les constats du moteur sur les fichiers modifiés, chacun
+ancré `{ criterion, file, line, severity, message, remediation }` : c’est la source des
+commentaires en ligne d’une revue de PR (contrat : `references/ci.md` de la skill `ultra11y`,
+« Revue de pull request »).
 
 ## 3. Rapport — une revue, pas un document de conformité
 

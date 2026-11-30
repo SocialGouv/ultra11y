@@ -68,8 +68,13 @@ import {
 } from "./verify.js";
 import { pruneRefuted, type PruneResult } from "./refute.js";
 import { groundItems } from "./grounding.js";
+import { buildReview, REVIEW_FILE } from "./review.js";
 import {
   buildAdjudicationWorklist,
+  resolveAdjudicationScope,
+  scopedAdjudicationWorklist,
+  scopedPageFilter,
+  type AdjudicationScope,
   writeAdjudication,
   applyAdjudication,
   hydrateAdjudication,
@@ -143,7 +148,8 @@ import { attributePages, derivePages, pageScopesFrom, pagesOf, renderPageGrid, u
 import { pagesForStandard, renderPageDocument, renderPagesDocument, renderPagesIndex } from "./pages-report.js";
 import { crawlBound, crawlUrls, extractTitle, parseSitemapUrls } from "./crawl.js";
 import { classifyProbe, describeUnreachable, type PageProbe, probePage, type Unreachable } from "./reachability.js";
-import { CORE_KEY, derivePackResults, resolveStandard, getPack, isCore, loadPack, findingsForStandard, type StandardId } from "./standards/index.js";
+import { CORE_KEY, derivePackResults, resolveStandard, getPack, hasId, isCore, loadPack, findingsForStandard, type StandardId } from "./standards/index.js";
+import { hasSC } from "./wcag.js";
 import { auditDocumentFor, isCurrentAudit, packAuditDocument, unwrapAudit } from "./standards/document.js";
 import { loadRuntimeStandards, loadConfig, type Ultra11yConfig } from "./config.js";
 import { buildManifest, listPhases, orchestrateRun, PHASES } from "./orchestrate.js";
@@ -224,6 +230,9 @@ const VALUE_FLAGS = new Set([
   // `scan --baseline`: a previous `scan --json`, the rendered regression gate's reference.
   "baseline",
   "since",
+  // `verify --manual`: scope the adjudication to these criteria / audited page ids (comma lists).
+  "criteria",
+  "pages",
   "max-files",
   "dedup",
   "only",
@@ -3272,6 +3281,83 @@ function applyPrune(p: ParsedArgs, standard: StandardId, items: VerifyItem[], la
   return pruned;
 }
 
+/** A comma list flag (`--criteria 1.1,11.2`), trimmed; undefined when absent. */
+function commaList(v: string | boolean | undefined): string[] | undefined {
+  if (typeof v !== "string") return undefined;
+  const list = v
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+  return list.length ? list : undefined;
+}
+
+/** The scope `verify --manual` was asked for: `--since <ref>` (or the diff the audit recorded),
+ *  `--criteria`, `--pages`. `undefined` when nothing scopes it — the full worklist, unchanged —
+ *  and `null` on a usage error, already reported. */
+function adjudicationScopeOf(p: ParsedArgs, audit: AuditResult, standard: StandardId, lang: Lang): AdjudicationScope | undefined | null {
+  const scope: AdjudicationScope = {};
+  const since = p.flags.since;
+  if (since !== undefined) {
+    if (typeof since !== "string" || !since) {
+      console.error(
+        lang === "fr" ? "ultra11y verify : --since exige une référence git (ex. origin/main)." : "ultra11y verify: --since needs a git ref (e.g. origin/main).",
+      );
+      return null;
+    }
+    const root = typeof p.flags.cwd === "string" ? (p.flags.cwd as string) : ".";
+    try {
+      scope.diff = { since, changed: changedSince(since, root) };
+    } catch (e) {
+      console.error(`ultra11y verify: ${(e as Error).message}`);
+      return null;
+    }
+  } else if (audit.scope.diff) {
+    // The audit was itself scoped to a diff: its adjudication is scoped to the same one.
+    scope.diff = audit.scope.diff;
+  }
+  const criteria = commaList(p.flags.criteria);
+  if (p.flags.criteria !== undefined && !criteria) {
+    console.error(
+      lang === "fr"
+        ? "ultra11y verify : --criteria exige une liste d'identifiants (ex. 1.1,11.2)."
+        : "ultra11y verify: --criteria needs a list of ids (e.g. 1.1,11.2).",
+    );
+    return null;
+  }
+  if (criteria) {
+    const pack = isCore(standard) ? undefined : loadPack(standard);
+    const unknown = criteria.filter((id) => (pack ? !hasId(pack, id) : !hasSC(id)));
+    if (unknown.length) {
+      console.error(
+        lang === "fr"
+          ? `ultra11y verify : --criteria : critère(s) inconnu(s) du référentiel ${standard} : ${unknown.join(", ")}.`
+          : `ultra11y verify: --criteria: unknown criterion(ia) for ${standard}: ${unknown.join(", ")}.`,
+      );
+      return null;
+    }
+    scope.criteria = criteria;
+  }
+  const pages = commaList(p.flags.pages);
+  if (p.flags.pages !== undefined && !pages) {
+    console.error(lang === "fr" ? "ultra11y verify : --pages exige une liste d'identifiants de page." : "ultra11y verify: --pages needs a list of page ids.");
+    return null;
+  }
+  if (pages) {
+    const known = new Set(pagesOf(audit).map((pg) => pg.id));
+    const unknown = pages.filter((id) => !known.has(id));
+    if (unknown.length) {
+      console.error(
+        lang === "fr"
+          ? `ultra11y verify : --pages : page(s) absente(s) de l'audit : ${unknown.join(", ")}${known.size ? ` (connues : ${[...known].slice(0, 8).join(", ")}${known.size > 8 ? "…" : ""})` : " (l'audit n'a aucune page)"}.`
+          : `ultra11y verify: --pages: page(s) not in the audit: ${unknown.join(", ")}${known.size ? ` (known: ${[...known].slice(0, 8).join(", ")}${known.size > 8 ? "…" : ""})` : " (the audit has no pages)"}.`,
+      );
+      return null;
+    }
+    scope.pages = pages;
+  }
+  return Object.keys(scope).length ? scope : undefined;
+}
+
 /** The `--report` worklist path of `verify`, split out when `--apply` grew a `--prune`. */
 function cmdVerifyWorklist(p: ParsedArgs, langIn: Lang): number {
   let lang = langIn;
@@ -3302,7 +3388,15 @@ function cmdVerifyWorklist(p: ParsedArgs, langIn: Lang): number {
       console.error(M.fileNotFoundOrInvalid("verify", "--in", inFlag, resolveLang(p.flags)));
       return 2;
     }
-    const adjItems = buildAdjudicationWorklist(audit, { standard });
+    // A PULL REQUEST'S REVIEW: scope the worklist to what the change can affect (`--since`, or the
+    // diff a `audit --since` recorded), to named criteria (`--criteria`), to named pages
+    // (`--pages`). No flag and no recorded diff: the full worklist, exactly as before.
+    const scoping = adjudicationScopeOf(p, audit, standard, lang);
+    if (scoping === null) return 2;
+    const cwd = typeof p.flags.cwd === "string" ? (p.flags.cwd as string) : undefined;
+    const scope = scoping ? resolveAdjudicationScope(audit, scoping, cwd) : undefined;
+    const scoped = scope ? scopedAdjudicationWorklist(audit, { ...scope, standard, ...(cwd ? { cwd } : {}) }) : undefined;
+    const adjItems = scoped ? scoped.items : buildAdjudicationWorklist(audit, { standard });
     // MAY THIS BRIEF INVITE A WEB LOOKUP? The criterion's official URL is printed either
     // way — it is a fact about where the vendored text came from. The sentence telling an
     // adjudicator it may go read it is an instruction, and it is only true where a web tool
@@ -3319,8 +3413,39 @@ function cmdVerifyWorklist(p: ParsedArgs, langIn: Lang): number {
     const unrendered = unrenderedResidual(audit, adjItems);
     // THE AUDITED PAGES (#197), named in the worklist so the filler knows which ids may key a
     // `pages` map. Data, not validation: the fold checks `pages` keys against the audit itself.
-    const auditedPages = pagesOf(audit).map(({ id, name, url }) => ({ id, name, url }));
-    const w = writeAdjudication(adjItems, out, { standard, auditDate: audit.date, lang, unrendered, web, pages: auditedPages });
+    const pageInScope = scopedPageFilter(scope);
+    const auditedPages = pagesOf(audit)
+      .filter((pg) => !pageInScope || pageInScope(pg.id))
+      .map(({ id, name, url }) => ({ id, name, url }));
+    const w = writeAdjudication(adjItems, out, { standard, auditDate: audit.date, lang, unrendered, web, pages: auditedPages, ...(scope ? { scope } : {}) });
+    // The engine's own findings on the changed lines, for a bot to post as inline comments.
+    const reviewPath = scope?.diff ? join(out, REVIEW_FILE) : undefined;
+    const review = scope?.diff ? buildReview(audit, scope.diff, { standard, lang, ...(cwd ? { cwd } : {}) }) : undefined;
+    if (reviewPath && review) writeFileSync(reviewPath, JSON.stringify(review, null, 2) + "\n");
+    if (scope && scoped) {
+      const what = [
+        scope.diff
+          ? lang === "fr"
+            ? `diff${scope.diff.since ? ` depuis ${scope.diff.since}` : ""} (${scope.diff.changed.length} fichier(s), ${scope.affectedPages?.length ?? 0} page(s) touchée(s))`
+            : `diff${scope.diff.since ? ` since ${scope.diff.since}` : ""} (${scope.diff.changed.length} file(s), ${scope.affectedPages?.length ?? 0} page(s) reached)`
+          : "",
+        scope.criteria ? `--criteria ${scope.criteria.join(",")}` : "",
+        scope.pages ? `--pages ${scope.pages.join(",")}` : "",
+      ]
+        .filter(Boolean)
+        .join(", ");
+      console.error(
+        lang === "fr"
+          ? `ultra11y verify : liste restreinte — ${what} : ${scoped.kept.length} critère(s) retenu(s), ${scoped.dropped.length} écarté(s).${review ? ` ${review.findings.length} constat(s) du moteur sur les fichiers modifiés → ${reviewPath}` : ""}`
+          : `ultra11y verify: scoped worklist — ${what}: ${scoped.kept.length} criterion(ia) kept, ${scoped.dropped.length} dropped.${review ? ` ${review.findings.length} engine finding(s) on the changed files → ${reviewPath}` : ""}`,
+      );
+      if (scope.diff && scoped.kept.length === 0)
+        console.error(
+          lang === "fr"
+            ? "ultra11y verify : le diff ne touche aucune interface auditée — rien à arbitrer."
+            : "ultra11y verify: the diff touches no audited interface — nothing to adjudicate.",
+        );
+    }
     if (unrendered.length) {
       const ids = unrendered.join(" · ");
       console.error(
@@ -3329,7 +3454,7 @@ function cmdVerifyWorklist(p: ParsedArgs, langIn: Lang): number {
           : `ultra11y verify: ${unrendered.length} criterion(ia) need a rendered page and no page was snapshotted — they will stay "to assess" whatever happens. Run \`ultra11y scan <url> --merge ${inFlag}\` first. Affected: ${ids}`,
       );
     }
-    if (adjItems.every((it) => it.evidence.length === 0)) {
+    if (!scope?.diff && adjItems.every((it) => it.evidence.length === 0)) {
       console.error(
         lang === "fr"
           ? `ultra11y verify : aucune évidence n'a pu être extraite (${audit.scope.inputs.join(", ")} introuvable ?) — lancez --manual depuis le répertoire de l'audit.`
@@ -3339,7 +3464,26 @@ function cmdVerifyWorklist(p: ParsedArgs, langIn: Lang): number {
     if (p.flags.json)
       console.log(
         JSON.stringify(
-          { mdPath: w.mdPath, todoPath: w.todoPath, itemsDir: w.itemsDir, verdictsPath: w.verdictsPath, count: w.count, items: adjItems },
+          {
+            mdPath: w.mdPath,
+            todoPath: w.todoPath,
+            itemsDir: w.itemsDir,
+            verdictsPath: w.verdictsPath,
+            count: w.count,
+            ...(scope && scoped
+              ? {
+                  scope: {
+                    ...scope,
+                    kept: scoped.kept.length,
+                    dropped: scoped.dropped.length,
+                    keptCriteria: scoped.kept,
+                    droppedCriteria: scoped.dropped,
+                  },
+                }
+              : {}),
+            ...(reviewPath ? { reviewPath } : {}),
+            items: adjItems,
+          },
           null,
           2,
         ),
@@ -3471,7 +3615,8 @@ function trialAnchorFallbacks(
     return undefined;
   }
   const cwd = typeof p.flags.cwd === "string" ? (p.flags.cwd as string) : undefined;
-  const evidence = evidenceForCriteria(audit, ids, { cwd, standard });
+  // Scoped like `verify --manual` scopes a worklist over this audit: by the diff it recorded.
+  const evidence = evidenceForCriteria(audit, ids, { cwd, standard, ...(audit.scope.diff ? { scope: { diff: audit.scope.diff } } : {}) });
   const { citationDrift } = adjudicationLimits(cwd);
   return (it, cite) => evidenceFallback(evidence.get(it.criteriaId) ?? [], cite, citationDrift).fallback;
 }
