@@ -23,9 +23,14 @@ export interface Discovery {
   stagedContent?: Map<string, string>; // staged mode only: file → index blob content
 }
 
-function git(args: string[], maxBuffer?: number): string | null {
+function git(args: string[], maxBuffer?: number, cwd?: string): string | null {
   try {
-    return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], ...(maxBuffer ? { maxBuffer } : {}) });
+    return execFileSync("git", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      ...(maxBuffer ? { maxBuffer } : {}),
+      ...(cwd ? { cwd } : {}),
+    });
   } catch {
     return null;
   }
@@ -46,10 +51,14 @@ export function gitChangedFiles(ref?: string): string[] | null {
       if (t) out.add(t);
     }
   };
+  // Every command runs from the repo root so ALL paths come back repo-root-relative
+  // before being resolved below. `git diff --name-only` is root-relative anyway, but
+  // `git ls-files` answers relative to its cwd (and only under it): run from a monorepo
+  // package, untracked files were joined onto the root at the wrong path and dropped.
   // --diff-filter=d drops deletions: we never audit a file that no longer exists.
-  add(git(["diff", "--name-only", "--diff-filter=d", base]));
-  add(git(["diff", "--name-only", "--diff-filter=d", "--cached", base]));
-  add(git(["ls-files", "--others", "--exclude-standard"]));
+  add(git(["diff", "--name-only", "--diff-filter=d", base], undefined, repoRoot));
+  add(git(["diff", "--name-only", "--diff-filter=d", "--cached", base], undefined, repoRoot));
+  add(git(["ls-files", "--others", "--exclude-standard"], undefined, repoRoot));
   const cwd = process.cwd();
   return [...out].map((p) => relative(cwd, join(repoRoot, p)));
 }
@@ -61,9 +70,9 @@ export function gitChangedFiles(ref?: string): string[] | null {
 export function gitStagedFiles(): string[] | null {
   const top = git(["rev-parse", "--show-toplevel"]);
   if (top === null) return null;
-  const out = git(["diff", "--cached", "--name-only", "--diff-filter=d"]);
-  if (out === null) return null;
   const repoRoot = top.trim();
+  const out = git(["diff", "--cached", "--name-only", "--diff-filter=d"], undefined, repoRoot);
+  if (out === null) return null;
   const cwd = process.cwd();
   return out
     .split("\n")
