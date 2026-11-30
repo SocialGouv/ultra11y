@@ -47,7 +47,7 @@ bot s’appuie sur :
 | `sample check` | vérifier l’échantillon de pages de `.ultra11yrc.json` au regard des types de pages requis par le référentiel |
 | `scan --sample --merge <audit.json>` | rendre, capturer en instantané et replier l’échantillon de pages (`--storage-state` pour les pages derrière une connexion) |
 | `verify --apply <ledger>` | rejouer le registre des verdicts commité (`.ultra11y/verdicts/<standard>.json`) — une re-vérification sur des preuves fraîches, jamais un simple hit de cache |
-| `verify --manual` | la liste de travail d’arbitrage pour les critères encore « à évaluer » |
+| `verify --manual` | la liste de travail d’arbitrage pour les critères encore « à évaluer » (`--since <ref>` / `--criteria` / `--pages` pour une revue de PR, voir plus bas) |
 | `verify --apply <adjudication.json> --ledger <file>` | le repli fail-closed, qui enregistre les verdicts acceptés ; sort en 1 dès qu’un critère est refusé (repli incomplet, audit partiel écrit), comme le rejeu d’un registre |
 | `verify --report …` · `verify --apply <VERIFY.todo.json> --prune` | la contre-vérification : chaque affirmation écrite mise à l’épreuve, les réfutées retirées |
 | `report` · `report --html` | le rapport de conformité daté, et son HTML imprimable |
@@ -63,6 +63,57 @@ orchestrateur ; voir `references/orchestrators.md`.
 Le moteur n’émet aucun rendu propre à la CI (pas de SARIF, pas d’annotations de workflow, pas
 de commentaire de pull request) : le bot lit les documents JSON ci-dessus et publie ce qu’il
 décide de publier.
+
+## Revue de pull request
+
+Pour relire une pull request, le bot n’a pas à payer l’arbitrage de toute l’application : une
+liste complète coûte environ 173 k jetons d’entrée par passe. `verify --manual` se restreint au
+diff, par des flags **additifs** — sans eux, et sans diff enregistré dans l’audit, la liste est
+exactement celle d’avant :
+
+```
+ultra11y audit <globs> --standard rgaa --json --out .ultra11y/review
+ultra11y verify --manual --in .ultra11y/review/audit-latest.json --standard rgaa --since origin/main --out .ultra11y/review --json
+# l’agent remplit .ultra11y/review/ADJUDICATE.verdicts.json (un brief par critère dans .ultra11y/review/adjudicate/)
+ultra11y verify --apply .ultra11y/review/ADJUDICATE.verdicts.json --in .ultra11y/review/audit-latest.json --out .ultra11y/review
+```
+
+Les sorties vont sous `.ultra11y/` : un fichier non suivi fait partie du diff pour `--since`,
+sauf sous `.ultra11y/`, que la portée ignore.
+
+| Flag | Effet |
+|---|---|
+| `--since <ref>` | ne moissonne que les fichiers modifiés depuis la merge-base (`<ref>...HEAD`, plus les fichiers non commités et non suivis), les captures qu’ils ont rendues et les instantanés des pages qu’ils atteignent ; un critère sans rien là-dedans est écarté. Sans `--since`, le diff qu’un `audit --since` a enregistré (`scope.diff`) est repris. Les artefacts d’ultra11y (`.ultra11y/`) ne comptent pas comme changement |
+| `--criteria <ids>` | seulement ces critères (`1.1,11.2`) ; un identifiant inconnu du référentiel sort en 2 |
+| `--pages <ids>` | seulement ces pages auditées ; les instantanés des autres ne sont pas moissonnés et la table `pages` d’un verdict ne peut pas les nommer ; une page inconnue sort en 2 |
+
+- La sortie `--json` porte `scope` : la portée appliquée, `kept` / `dropped` (nombre de critères
+  retenus / écartés) et `keptCriteria` / `droppedCriteria`. Un diff qui ne touche aucune
+  interface auditée donne une liste vide (`count: 0`) : il n’y a rien à payer.
+- La portée est **enregistrée dans `ADJUDICATE.todo.json` et `ADJUDICATE.verdicts.json`**
+  (`scope`) : `verify --apply` re-dérive les preuves sous la même portée, si bien que les
+  citations pré-remplies s’ancrent, et juge la couverture contre la liste restreinte — les
+  critères hors portée restent « à évaluer », ni manquants ni refusés.
+- Sous un diff, `verify --manual` écrit aussi **`review.json`** à côté de la liste : les
+  constats du moteur sur les fichiers modifiés, à publier en commentaires de revue en ligne.
+
+```json
+{
+  "tool": "ultra11y", "kind": "review", "schemaVersion": 1, "standard": "rgaa",
+  "since": "origin/main", "changed": ["src/components/Logo.tsx"],
+  "findings": [
+    { "criterion": "1.1", "criteria": ["1.1"], "file": "src/components/Logo.tsx", "line": 12,
+      "severity": "majeur", "message": "…", "remediation": "…", "ruleId": "img-alt-missing" }
+  ]
+}
+```
+
+  `file` est toujours un fichier du diff, tel que git l’écrit ; `line` y est la ligne du constat
+  (un constat relevé sur une capture est ramené à la ligne de son composant source, ou à 1 quand
+  seul le fichier est connu). Un ancrage partagé par plusieurs critères est **une** entrée,
+  `criterion` étant le premier de `criteria` ; `severity` vaut `bloquant`, `majeur` ou `mineur`.
+  Seuls les constats normatifs du moteur y figurent — ni recommandation, ni verdict d’agent (ceux-ci
+  arrivent dans l’audit après `verify --apply`). Les textes suivent `--lang`.
 
 ## Comment ce dépôt se publie lui-même (npm trusted publishing)
 

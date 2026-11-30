@@ -10,6 +10,7 @@ import type {
   AuditResult,
   AxeEngineInfo,
   CriterionResult,
+  DiffScope,
   DocumentAudit,
   DynamicEngine,
   Finding,
@@ -40,7 +41,7 @@ import { docRuleRan, runPackRules } from "./standards/pack-rules.js";
 import { buildGraphAndDocs } from "./graph/build.js";
 import type { DepGraph } from "./graph/graph.js";
 import { discover } from "./discover.js";
-import { GRAPH_ONLY_EXT } from "./glob.js";
+import { GRAPH_ONLY_EXT, toPosix } from "./glob.js";
 import { readText, today } from "./util.js";
 import { resolveMessage } from "./messages.js";
 import { reflowClippedParams } from "./probes.js";
@@ -841,6 +842,7 @@ function documentAudit(doc: Doc, fired: ReadonlySet<string>): DocumentAudit {
 interface FinalizeExtra {
   truncated?: { limit: number; total: number; skipped: number };
   dedup?: { canonicalFiles: number; duplicateFiles: number };
+  diff?: DiffScope;
 }
 
 /** Did the RENDERED tier measure this criterion on every page in scope, and find nothing?
@@ -1199,6 +1201,7 @@ function finalize(acc: Accum, inputs: string[], extra: FinalizeExtra = {}): Audi
       files: acc.fileCount,
       ...(extra.truncated ? { truncated: extra.truncated } : {}),
       ...(extra.dedup ? { dedup: extra.dedup } : {}),
+      ...(extra.diff ? { diff: extra.diff } : {}),
       ...(acc.opaqueLibs.size ? { rendered: { opaqueLibraries: [...acc.opaqueLibs].sort(), files: acc.opaqueFiles } } : {}),
       ...(acc.sfcFiles ? { sourceTemplate: { files: acc.sfcFiles, extensions: [...acc.sfcExts].sort() } } : {}),
       ...(acc.captures.length
@@ -1418,9 +1421,14 @@ export function runAudit(opts: AuditInput): AuditResult {
     foldDoc(acc, parseSource(opts.stdin, "<stdin>", { forceJsx: opts.forceJsx }), graph);
   }
 
+  // THE DIFF, recorded so `verify --manual` can scope the adjudication to the same change. Only
+  // when git really scoped the run: a fallback to a full scan (no git) audited everything.
+  const diff: DiffScope | undefined =
+    diffMode && !gitUnavailable ? { ...(opts.since && !opts.staged ? { since: opts.since } : {}), changed: [...discovered].map(toPosix).sort() } : undefined;
   const result = finalize(acc, opts.inputs, {
     ...(truncated ? { truncated } : {}),
     ...(duplicateFiles > 0 ? { dedup: { canonicalFiles, duplicateFiles } } : {}),
+    ...(diff ? { diff } : {}),
   });
   if (graph) {
     enrichCaptureOrigins(result.findings, graph); // anchor capture findings at the source component line

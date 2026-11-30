@@ -16,6 +16,7 @@ import type {
   Auditor,
   Automatability,
   CriterionCitation,
+  DiffScope,
   Finding,
   Lang,
   PackCriterionAdjudication,
@@ -70,6 +71,10 @@ import { guidanceForCriterion } from "./guidance/index.js";
 import { guidanceExampleBlock } from "./prd.js";
 import { INAPPLICABLE_STATUS, isAdjudicated } from "./types.js";
 import { derivePages, fileOnPage, pageGridModel, pagesOf } from "./pages.js";
+import { CAPTURES_DIR, capturesForSources } from "./capture.js";
+import { selectAffected } from "./affected.js";
+import { routePath } from "./routes.js";
+import { toPosix } from "./glob.js";
 
 /** Cap on CONTENT CLASSES shown per criterion — not on anchors.
  *
@@ -281,7 +286,28 @@ export interface AdjudicationFile {
   // ids may key a `pages` map. DATA, not validation: the fold validates `pages` keys against
   // the audit itself, so a stale or hand-edited list here can never widen what is accepted.
   pages?: { id: string; name: string; url: string }[];
+  // What this worklist was SCOPED to (`verify --manual --since/--criteria/--pages`). Persisted so
+  // `verify --apply` re-derives the evidence over the very same files — the citation gate
+  // matches each cited anchor against that re-derivation — and judges coverage against the
+  // scoped worklist rather than every open criterion. Absent on a full worklist.
+  scope?: AdjudicationScope;
   items: AdjudicationItem[];
+}
+
+/** What an adjudication is scoped to. Every field NARROWS: the harvest of a scoped worklist is
+ *  a subset of the unscoped one (plus the captures the changed sources rendered), never more. */
+export interface AdjudicationScope {
+  /** The change under review: only its files, the captures they rendered and the snapshots of
+   *  the pages it reaches are harvested, and a criterion with nothing there is not offered. */
+  diff?: DiffScope;
+  /** The audited page ids the diff reaches. Resolved ONCE by `resolveAdjudicationScope` (it
+   *  walks the import graph) and persisted, so the fold re-derives without re-walking. */
+  affectedPages?: string[];
+  /** Only these criteria are offered (ids of the active standard). */
+  criteria?: string[];
+  /** Only these audited pages: other pages' snapshots are not harvested, and a `pages` map may
+   *  not name them. */
+  pages?: string[];
 }
 
 /** What the filler of an adjudication file is allowed to write, stated in the file. */
@@ -317,13 +343,135 @@ export function adjudicationContract(): AdjudicationContract {
   };
 }
 
+/** Same file, spelled two ways (`src/x.tsx` vs `/repo/src/x.tsx`): suffix match on posix paths. */
+function samePath(a: string, b: string): boolean {
+  const x = toPosix(a);
+  const y = toPosix(b);
+  return x === y || x.endsWith(`/${y}`) || y.endsWith(`/${x}`);
+}
+
+/** The audited pages a set of changed files reaches: a page that declares one of them as a
+ *  source, a page the import graph walks up to (src/affected.ts, which also reads Next.js route
+ *  files), and the journey states of any page reached. Best-effort: a graph that cannot be built
+ *  only loses the second way, never fails the worklist. */
+export function affectedPageIds(audit: AuditResult, changed: readonly string[], cwd?: string): string[] {
+  const pages = pagesOf(audit);
+  if (!pages.length || !changed.length) return [];
+  const hit = new Set(pages.filter((p) => changed.some((c) => fileOnPage(c, p))).map((p) => p.id));
+  try {
+    const routes = selectAffected({ root: cwd ?? ".", changed: [...changed], sample: pages.map((p) => ({ id: p.id, url: p.url, sources: p.sources })) }).routes;
+    for (const r of routes) {
+      for (const p of pages) if (r.sampleId === p.id || routePath(p.url) === r.path) hit.add(p.id);
+    }
+  } catch {
+    /* no graph: the declared sources above still stand */
+  }
+  for (const p of pages) if (p.parent !== undefined && hit.has(p.parent)) hit.add(p.id);
+  return [...hit].sort();
+}
+
+/** Complete a scope before it is used and persisted: the pages its diff reaches, resolved once. */
+export function resolveAdjudicationScope(audit: AuditResult, scope: AdjudicationScope, cwd?: string): AdjudicationScope {
+  const out: AdjudicationScope = {};
+  if (scope.diff) {
+    // ultra11y's own artefacts (snapshots, captures, ledgers under `.ultra11y/`) are not the change
+    // under review: a CI job regenerates them, untracked, before reviewing — and counting them
+    // would put every page back in scope. A snapshot enters through the pages the diff reaches.
+    const changed = scope.diff.changed.map(toPosix).filter((f) => !/(?:^|\/)\.ultra11y\//.test(f));
+    out.diff = { ...(scope.diff.since ? { since: scope.diff.since } : {}), changed: [...new Set(changed)].sort() };
+    out.affectedPages = scope.affectedPages ?? affectedPageIds(audit, out.diff.changed, cwd);
+  }
+  if (scope.criteria?.length) out.criteria = [...new Set(scope.criteria)];
+  if (scope.pages?.length) out.pages = [...new Set(scope.pages)].sort();
+  return out;
+}
+
+/** The scope a worklist file carries, read defensively — the file is untrusted JSON, and a
+ *  malformed scope must fold as no scope rather than crash the fold. */
+export function readAdjudicationScope(raw: unknown): AdjudicationScope | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const strings = (v: unknown): string[] | undefined => (Array.isArray(v) && v.every((x) => typeof x === "string") ? (v as string[]) : undefined);
+  const out: AdjudicationScope = {};
+  const d = r.diff as Record<string, unknown> | undefined;
+  const changed = d && typeof d === "object" ? strings(d.changed) : undefined;
+  if (changed) out.diff = { ...(typeof d?.since === "string" ? { since: d.since } : {}), changed };
+  const affected = strings(r.affectedPages);
+  if (out.diff && affected) out.affectedPages = affected;
+  const criteria = strings(r.criteria);
+  if (criteria?.length) out.criteria = criteria;
+  const pages = strings(r.pages);
+  if (pages?.length) out.pages = pages;
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** May a page scope's verdicts and evidence name this page? `undefined` when every page may. */
+export function scopedPageFilter(scope: AdjudicationScope | undefined): ((pageId: string) => boolean) | undefined {
+  if (!scope || (!scope.pages && !scope.diff)) return undefined;
+  const listed = scope.pages ? new Set(scope.pages) : undefined;
+  const reached = scope.diff ? new Set(scope.affectedPages ?? []) : undefined;
+  return (id) => (!listed || listed.has(id)) && (!reached || reached.has(id));
+}
+
+/** THE ONE SCOPED-HARVEST RULE, shared by the worklist, the fold's re-derivation
+ *  (`hydrateAdjudication`, `applyAdjudication`) and the trial (`evidenceForCriteria`) — the
+ *  citation gate matches a cited anchor against a re-derived harvest, so the three must read
+ *  exactly the same files or a verdict made on the worklist stops grounding at the fold.
+ *
+ *  It FILTERS the unscoped discovery rather than building a second one, so a scoped harvest is
+ *  never wider than the audit: the changed files among the audit's inputs, the snapshots of the
+ *  pages the diff reaches, and — the one addition — the captures the changed sources rendered
+ *  (`capturesForSources`), which a diff-scoped audit read without naming them as inputs.
+ *  `undefined` when nothing scopes the files (no diff, no page list): the unscoped path is then
+ *  taken untouched. */
+interface HarvestScope {
+  files(discovered: string[]): string[];
+  /** Does an engine finding (a pack criterion's candidate) fall inside the scope? */
+  touches(f: Finding): boolean;
+}
+
+function harvestScope(scope: AdjudicationScope | undefined, cwd?: string): HarvestScope | undefined {
+  if (!scope || (!scope.diff && !scope.pages)) return undefined;
+  const at = (f: string): string => toPosix(resolve(cwd ?? ".", f));
+  const diff = scope.diff;
+  const changed = new Set((diff?.changed ?? []).map(at));
+  const captures = diff ? capturesForSources(cwd ? join(cwd, CAPTURES_DIR) : CAPTURES_DIR, diff.changed) : [];
+  const captured = new Set(captures.map(at));
+  const listed = scope.pages ? new Set(scope.pages) : undefined;
+  const reached = new Set(scope.affectedPages ?? []);
+  const pageAllowed = (page: string | undefined): boolean => page === undefined || !listed || listed.has(page);
+  const inDiff = (file: string, page: string | undefined): boolean =>
+    !diff || changed.has(at(file)) || captured.has(at(file)) || (page !== undefined && reached.has(page));
+  return {
+    files(discovered) {
+      const out = discovered.filter((f) => pageAllowed(pageOfDoc(f)) && inDiff(f, pageOfDoc(f)));
+      const seen = new Set(out.map(at));
+      for (const c of captures) {
+        if (seen.has(at(c)) || !pageAllowed(pageOfDoc(c))) continue;
+        seen.add(at(c));
+        out.push(c);
+      }
+      return out;
+    },
+    touches(f) {
+      const page = f.page ?? pageOfDoc(f.file);
+      if (!pageAllowed(page)) return false;
+      if (!diff || inDiff(f.file, page)) return true;
+      const src = f.origin?.sourceFile;
+      return src !== undefined && diff.changed.some((c) => samePath(src, c));
+    },
+  };
+}
+
 /** Resolve the audit's scope inputs back to parsed docs (harvesting reads the same files
  *  the audit did — run `verify --manual` from the audit's cwd). Best-effort: unreadable /
- *  vanished files are skipped, exactly like the audit's own read loop. */
-function docsForAudit(audit: AuditResult, cwd?: string): Doc[] {
+ *  vanished files are skipped, exactly like the audit's own read loop. A scoped adjudication
+ *  narrows the files through `harvestScope`, and only then. */
+function docsForAudit(audit: AuditResult, cwd?: string, scope?: AdjudicationScope): Doc[] {
   const inputs = audit.scope.inputs.filter((i) => i !== "-" && i !== "<stdin>");
-  if (!inputs.length) return [];
-  const { files } = discover(inputs, {});
+  const hs = harvestScope(scope, cwd);
+  if (!inputs.length && !hs) return [];
+  const files = hs ? hs.files(inputs.length ? discover(inputs, {}).files : []) : discover(inputs, {}).files;
   const docs: Doc[] = [];
   for (const f of files) {
     try {
@@ -564,10 +712,51 @@ function withCandidates(harvest: Evidence[], findings: readonly Finding[], limit
  *  Keying by the pack's own criteria is not cosmetic: it is what lets an item carry the
  *  criterion's numbered tests, and therefore what lets `normativeRefResolves` check a citation
  *  against THIS criterion's tests instead of accepting any id of the right shape. */
-export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: string; standard?: StandardId } = {}): AdjudicationItem[] {
-  const docs = docsForAudit(audit, opts.cwd);
-  const standard = opts.standard;
-  const limits = adjudicationLimits(opts.cwd);
+export function buildAdjudicationWorklist(audit: AuditResult, opts: WorklistOptions = {}): AdjudicationItem[] {
+  return scopedAdjudicationWorklist(audit, opts).items;
+}
+
+/** The worklist's options: where it was produced, the standard, and an optional scope. */
+export interface WorklistOptions extends AdjudicationScope {
+  cwd?: string;
+  standard?: StandardId;
+}
+
+/** A scoped worklist and what the scope did: `kept` are the criteria offered, `dropped` the open
+ *  criteria the scope left out (filtered by `criteria`, or — under a diff — with nothing in the
+ *  change to rule on: paying a model to guess NA on an untouched criterion buys nothing). */
+export interface ScopedWorklist {
+  items: AdjudicationItem[];
+  kept: string[];
+  dropped: string[];
+}
+
+export function scopedAdjudicationWorklist(audit: AuditResult, opts: WorklistOptions = {}): ScopedWorklist {
+  const scope = opts.diff && opts.affectedPages === undefined ? resolveAdjudicationScope(audit, opts, opts.cwd) : opts;
+  const hs = harvestScope(scope, opts.cwd);
+  const wanted = scope.criteria?.length ? new Set(scope.criteria) : undefined;
+  const considered: string[] = [];
+  const offer = (id: string): boolean => {
+    considered.push(id);
+    return !wanted || wanted.has(id);
+  };
+  const items = worklistItems(audit, opts.cwd, opts.standard, scope, hs, offer).filter((it) => !scope.diff || it.evidence.length > 0);
+  const kept = items.map((it) => it.criteriaId);
+  const keptSet = new Set(kept);
+  return { items, kept, dropped: considered.filter((id) => !keptSet.has(id)) };
+}
+
+function worklistItems(
+  audit: AuditResult,
+  cwd: string | undefined,
+  standard: StandardId | undefined,
+  scope: AdjudicationScope,
+  hs: HarvestScope | undefined,
+  offer: (id: string) => boolean,
+): AdjudicationItem[] {
+  const docs = docsForAudit(audit, cwd, scope);
+  const limits = adjudicationLimits(cwd);
+  const inScope = (findings: readonly Finding[] | undefined): Finding[] => (hs ? (findings ?? []).filter((f) => hs.touches(f)) : [...(findings ?? [])]);
 
   if (standard !== undefined && !isCore(standard)) {
     const pack = loadPack(standard);
@@ -583,8 +772,10 @@ export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: stri
       .filter(
         (pc) => packResultNeedsAdjudication(pc, getCriterion(pack, pc.id)) || (pc.status === "NC" && openOnPage.has(pc.id) && !alreadyAdjudicated.has(pc.id)),
       )
+      .filter((pc) => offer(pc.id))
       .map((pc) => {
         const crit = getCriterion(pack, pc.id);
+        const candidateFindings = inScope(pc.candidateFindings);
         const scs = crit?.wcag ?? pc.scs;
         const item = blankItem(
           pc.id,
@@ -598,7 +789,7 @@ export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: stri
           crit ? localize(pack, crit.titlePlain, pack.defaultLocale) : undefined,
           harvestSubjects(subjectsForPackCriterion(standard, pc.id, scs), docs),
           limits,
-          (pc.candidateFindings ?? []).map((finding) => ({
+          candidateFindings.map((finding) => ({
             ruleId: finding.ruleId,
             tests: crit?.automation?.rules.find((rule) => rule.id === finding.ruleId)?.tests ?? [],
             file: finding.file,
@@ -611,7 +802,7 @@ export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: stri
         // A candidate finding is the most pointed evidence a criterion can carry, so it is cited
         // beside the harvest rather than only in its place: once 10.11 harvested its stylesheets,
         // the reflow probe's own finding would otherwise have dropped out of what can be cited.
-        const candidates = withCandidates(item.evidence, pc.candidateFindings ?? [], limits.maxClasses);
+        const candidates = withCandidates(item.evidence, candidateFindings, limits.maxClasses);
         return {
           ...item,
           ...(pc.status === "manual" && pc.justification?.match(/Contre-expertise\s*:/i) ? { previousReview: pc.justification } : {}),
@@ -633,9 +824,11 @@ export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: stri
       });
   }
 
-  return audit.residualRisks.map((r: ResidualRisk) =>
-    blankItem(r.criteriaId, r.automatability, scTitle(r.criteriaId) ?? undefined, harvestSubjects(subjectsForSc(r.criteriaId), docs), limits),
-  );
+  return audit.residualRisks
+    .filter((r) => offer(r.criteriaId))
+    .map((r: ResidualRisk) =>
+      blankItem(r.criteriaId, r.automatability, scTitle(r.criteriaId) ?? undefined, harvestSubjects(subjectsForSc(r.criteriaId), docs), limits),
+    );
 }
 
 /** The harvested evidence behind ARBITRARY criteria — including ones a prior fold already
@@ -651,15 +844,24 @@ export function buildAdjudicationWorklist(audit: AuditResult, opts: { cwd?: stri
 export function evidenceForCriteria(
   audit: AuditResult,
   criteriaIds: readonly string[],
-  opts: { cwd?: string; standard?: StandardId } = {},
+  opts: { cwd?: string; standard?: StandardId; scope?: AdjudicationScope } = {},
 ): Map<string, Evidence[]> {
   const limits = adjudicationLimits(opts.cwd);
-  const docs = docsForAudit(audit, opts.cwd);
+  // The same scope the worklist was harvested under, or the citation it vouched for misses here.
+  const scope = opts.scope?.diff && opts.scope.affectedPages === undefined ? resolveAdjudicationScope(audit, opts.scope, opts.cwd) : opts.scope;
+  const hs = harvestScope(scope, opts.cwd);
+  const docs = docsForAudit(audit, opts.cwd, scope);
   const standard = opts.standard;
   const pack = standard !== undefined && !isCore(standard) ? loadPack(standard) : undefined;
   // Candidate findings only exist in pack mode, and a criterion's own `wcag` mapping decides
   // its subjects the same way `buildAdjudicationWorklist` lets it (its OWN subjects first).
-  const candidates = new Map(pack && standard ? derivePackResults(audit, standard).map((pc) => [pc.id, pc.candidateFindings ?? []] as const) : []);
+  const candidates = new Map(
+    pack && standard
+      ? derivePackResults(audit, standard).map(
+          (pc) => [pc.id, hs ? (pc.candidateFindings ?? []).filter((f) => hs.touches(f)) : (pc.candidateFindings ?? [])] as const,
+        )
+      : [],
+  );
   const out = new Map<string, Evidence[]>();
   for (const id of criteriaIds) {
     if (out.has(id)) continue;
@@ -1163,8 +1365,16 @@ export function applyAdjudication(
   // reopened to close manual page cells were accepted by the model, then rejected as surplus.
   const packMode = !isCore(adj.standard);
   const open = new Set<string>();
+  // A SCOPED worklist (a pull request's review) offered only the criteria its scope reaches, so
+  // that is the set it is complete against: the others were never in it, stay to assess as they
+  // were, and are neither a coverage gap nor a verdict this file may carry.
+  const scoped = readAdjudicationScope(adj.scope);
+  const scopedIds =
+    scoped && !packMode
+      ? new Set(buildAdjudicationWorklist(audit, { ...scoped, standard: adj.standard, cwd: opts.cwd }).map((it) => it.criteriaId))
+      : undefined;
   if (packMode) {
-    for (const item of buildAdjudicationWorklist(audit, { standard: adj.standard, cwd: opts.cwd })) {
+    for (const item of buildAdjudicationWorklist(audit, { ...scoped, standard: adj.standard, cwd: opts.cwd })) {
       open.add(item.criteriaId);
       if (byId.has(item.criteriaId)) continue;
       if (Object.hasOwn(expected, item.criteriaId)) uncovered(item.criteriaId);
@@ -1172,6 +1382,7 @@ export function applyAdjudication(
     }
   } else {
     for (const r of audit.residualRisks) {
+      if (scopedIds && !scopedIds.has(r.criteriaId)) continue;
       open.add(r.criteriaId);
       if (byId.has(r.criteriaId)) continue;
       if (Object.hasOwn(expected, r.criteriaId)) uncovered(r.criteriaId);
@@ -1584,9 +1795,17 @@ export function applyAdjudication(
         // page is NC run-wide and an open row would understate that failure.
         const auditPages = auditPageScopes();
         const runFindings = v === "NC" ? (it.findings ?? []).filter((f) => typeof f?.file === "string") : [];
+        const pageInScope = scopedPageFilter(scoped);
         for (const [pageId, rawPv] of Object.entries(rawPages as Record<string, unknown>)) {
           const subject = `criterion ${it.criteriaId}, page ${pageId}`;
           const page = auditPages.get(pageId);
+          if (page && pageInScope && !pageInScope(pageId)) {
+            blame(
+              it.criteriaId,
+              `${subject} is outside this adjudication's scope — its worklist was scoped to the pages the change reaches (or the ones --pages named)`,
+            );
+            continue;
+          }
           if (!page || page.basis === "not-audited") {
             const known = [...auditPages.values()].filter((p) => p.basis !== "not-audited").map((p) => p.id);
             blame(
@@ -1997,8 +2216,10 @@ export function applyAdjudication(
   // adjudication, AND the ones whose verdict the gate refused. A refused criterion keeps its
   // place in the residual set with the refusal as its reason — dropping it would report it as
   // decided, and blanking the reason is exactly the empty cell this release is removing.
+  // A criterion outside a scoped worklist (never `open`) was not this fold's to touch: it keeps
+  // its place, untouched. Without a scope every residual criterion is open.
   next.residualRisks = next.residualRisks
-    .filter((r) => byId.get(r.criteriaId)?.verdict === "manual" || rejectedSet.has(r.criteriaId))
+    .filter((r) => !open.has(r.criteriaId) || byId.get(r.criteriaId)?.verdict === "manual" || rejectedSet.has(r.criteriaId))
     .map((r) => (rejectedSet.has(r.criteriaId) ? { ...r, reason: rejectedWhy(r.criteriaId) } : r));
   recomputeTallies(next);
   next.adjudicated = { date: adj.auditDate, applied, stillManual, ...(rejectedCriteria.length ? { rejected: rejectedCriteria.length } : {}) };
@@ -3252,7 +3473,15 @@ export interface WriteAdjudicationResult {
 export function writeAdjudication(
   items: AdjudicationItem[],
   outDir: string,
-  opts: { standard: StandardId; auditDate: string; lang?: Lang; unrendered?: string[]; web?: boolean; pages?: { id: string; name: string; url: string }[] },
+  opts: {
+    standard: StandardId;
+    auditDate: string;
+    lang?: Lang;
+    unrendered?: string[];
+    web?: boolean;
+    pages?: { id: string; name: string; url: string }[];
+    scope?: AdjudicationScope;
+  },
 ): WriteAdjudicationResult {
   mkdirSync(outDir, { recursive: true });
   items = items.map(relativizeItem);
@@ -3268,6 +3497,7 @@ export function writeAdjudication(
     // The audited pages (#197), so the filler knows which ids may key a `pages` map. Advisory
     // data: the fold validates `pages` keys against the audit itself, never against this list.
     ...(opts.pages?.length ? { pages: opts.pages } : {}),
+    ...(opts.scope && Object.keys(opts.scope).length ? { scope: opts.scope } : {}),
     items,
   };
   writeFileSync(todoPath, JSON.stringify(file, null, 2) + "\n");
@@ -3419,7 +3649,11 @@ export function slimAdjudicationItems(items: AdjudicationItem[]): AdjudicationIt
 export function hydrateAdjudication(adj: AdjudicationFile, audit: AuditResult, opts: { cwd?: string } = {}): void {
   const needs = adj.items.filter((it) => !it.evidence || it.evidence.length === 0);
   if (!needs.length) return;
-  const derived = new Map(buildAdjudicationWorklist(audit, { ...opts, standard: adj.standard }).map((it) => [it.criteriaId, it]));
+  // Under the scope the worklist was written with — a scoped worklist's anchors are a scoped
+  // harvest's, and re-deriving them over the whole repository would pick other representatives.
+  const derived = new Map(
+    buildAdjudicationWorklist(audit, { ...readAdjudicationScope(adj.scope), ...opts, standard: adj.standard }).map((it) => [it.criteriaId, it]),
+  );
   for (const it of needs) {
     const full = derived.get(it.criteriaId);
     if (!full) continue;

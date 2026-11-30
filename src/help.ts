@@ -34,6 +34,7 @@ Usage:
   ultra11y verify   --report <md> [--standard rgaa] [--semantic] [--apply <verdicts.json>] [--max-verify <n>] [--out <dir>] [--json]
   ultra11y verify   --report <md> [--conformities <ledger|adjudication.json> | --no-conformities]   (also put the claimed CONFORMITIES on trial — on by default when a ledger exists)
   ultra11y verify   --report <md> --in <audit.json> --manual [--out <dir>] [--json]   (adjudicate the manual criteria)
+  ultra11y verify   --in <audit.json> --manual [--since <ref>] [--criteria <id,…>] [--pages <id,…>]   (a pull request's review: only what the change can affect, + review.json)
   ultra11y verify   --apply <adjudication.json> --in <audit.json> [--out <dir>]        (fold the adjudication into the audit)
   ultra11y verify   --apply <VERIFY.todo.json> --report <md> --in <audit.json> --out <dir> --prune   (APPLY the trial: delete refuted non-conformities, send refuted conformities back to « à évaluer »)
   ultra11y verify   --summary --verdicts <VERIFY.todo.json> --report <md> --in <audit.json> [--pruned <audit.json>] [--out <dir>] [--json]   (read-only bilan of the trial → TRIAL.md: confirmed, withdrawn/applied, contested engine decisions, coverage, gate)
@@ -494,6 +495,17 @@ Options:
                      verdict content-level against the cited source
   --manual           verify: with --in <audit.json>, emit an adjudication worklist over the
                      audit's residual (judgment / needs-rendering) criteria for the agent to rule
+                     · --since <ref>: scope the worklist to the diff since <ref> (git merge-base,
+                     plus uncommitted and untracked files): only the changed files, the captures
+                     they rendered and the snapshots of the pages they reach are harvested, and a
+                     criterion with nothing there is dropped. Without it, the diff an
+                     \`audit --since\` recorded is used. Also writes review.json: the engine's
+                     findings on the changed files, { criterion, file, line, severity, message,
+                     remediation }, for inline review comments. \`verify --apply\` re-derives the
+                     evidence under the same scope (it is stored in the worklist)
+  --criteria <ids>   verify --manual: only these criteria (comma list, ids of --standard)
+  --pages <ids>      verify --manual: only these audited pages (comma list of page ids) — other
+                     pages' snapshots are not harvested and a verdict's "pages" map may not name them
   --web / --no-web   verify --manual: whether each brief may INVITE a lookup of the
                      criterion's official page (the URL itself is always printed).
                      Default: on, except under CI — where the adjudicator holds
@@ -540,6 +552,7 @@ Usage :
   ultra11y verify   --report <md> [--standard rgaa] [--semantic] [--apply <verdicts.json>] [--max-verify <n>] [--out <dir>] [--json]
   ultra11y verify   --report <md> [--conformities <ledger|adjudication.json> | --no-conformities]   (met aussi en procès les CONFORMITÉS revendiquées — actif par défaut quand un registre existe)
   ultra11y verify   --report <md> --in <audit.json> --manual [--out <dir>] [--json]   (arbitrer les critères manuels)
+  ultra11y verify   --in <audit.json> --manual [--since <ref>] [--criteria <id,…>] [--pages <id,…>]   (revue de pull request : seulement ce que le changement peut toucher, + review.json)
   ultra11y verify   --apply <adjudication.json> --in <audit.json> [--out <dir>]        (intégrer l'arbitrage à l'audit)
   ultra11y verify   --apply <VERIFY.todo.json> --report <md> --in <audit.json> --out <dir> --prune   (APPLIQUER le procès : supprimer les non-conformités réfutées, renvoyer les conformités réfutées « à évaluer »)
   ultra11y verify   --summary --verdicts <VERIFY.todo.json> --report <md> --in <audit.json> [--pruned <audit.json>] [--out <dir>] [--json]   (bilan en lecture seule du procès → TRIAL.md : confirmées, retirées/appliquées, décisions du moteur contestées, couverture, barrière)
@@ -1040,6 +1053,18 @@ Options :
   --manual           verify : avec --in <audit.json>, émettre une liste de travail d'arbitrage sur
                      les critères résiduels de l'audit (jugement / rendu nécessaire) que l'agent
                      doit trancher
+                     · --since <ref> : restreindre la liste au diff depuis <ref> (merge-base git,
+                     plus les fichiers non commités et non suivis) : seuls les fichiers modifiés,
+                     les captures qu'ils ont rendues et les instantanés des pages qu'ils touchent
+                     sont moissonnés, et un critère sans rien là-dedans est écarté. Sans lui, le
+                     diff enregistré par \`audit --since\` est utilisé. Écrit aussi review.json : les
+                     constats du moteur sur les fichiers modifiés, { criterion, file, line,
+                     severity, message, remediation }, pour des commentaires de revue en ligne.
+                     \`verify --apply\` re-dérive l'évidence sous la même portée (stockée dans la liste)
+  --criteria <ids>   verify --manual : seulement ces critères (liste séparée par des virgules, du --standard)
+  --pages <ids>      verify --manual : seulement ces pages auditées (identifiants séparés par des
+                     virgules) — les instantanés des autres ne sont pas moissonnés et la table
+                     "pages" d'un verdict ne peut pas les nommer
   --web / --no-web   verify --manual : si chaque brief peut INVITER à consulter la page
                      officielle du critère (l'URL elle-même est toujours affichée).
                      Par défaut : oui, sauf en CI — où l'arbitre dispose de

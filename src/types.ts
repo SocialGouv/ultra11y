@@ -788,6 +788,14 @@ export interface PageCoverage {
   captures?: string[];
 }
 
+/** The diff an audit or an adjudication was scoped to (see `AuditResult.scope.diff`). */
+export interface DiffScope {
+  /** The git ref the change was compared against; absent for `--changed` (HEAD) and `--staged`. */
+  since?: string;
+  /** The changed files in scope, posix, relative to the directory the run started from. */
+  changed: string[];
+}
+
 export interface PageScope {
   id: string; // stable page id (a snapshot directory name)
   name: string;
@@ -1049,6 +1057,12 @@ export interface AuditResult {
     // More than one entry means two tiers measured with different engines, and the report says
     // so. Optional/additive — absent when no axe pass is on record.
     axe?: AxeEngineInfo[];
+    // THE DIFF this audit was scoped to (`audit --since/--changed/--staged`): the ref it was
+    // compared against (absent for --changed against HEAD and for --staged) and the files of the
+    // diff that were actually in scope, as discovery spelled them (relative to the directory the
+    // audit ran from, like `Finding.file`). `verify --manual` reads it to scope the adjudication
+    // to what the change can affect. Optional/additive — absent on a full audit.
+    diff?: DiffScope;
     // EVERY ROUTE the run knows of — the discovered inventory (`.ultra11y/routes.json`, written
     // by `pages discover --write`), the declared sample and the captured pages — each with how
     // it was observed. Set only when an inventory exists, so the annex lists every route and
