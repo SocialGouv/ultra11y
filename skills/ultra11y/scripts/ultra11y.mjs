@@ -44503,9 +44503,14 @@ function buildGraphAndDocs(files, opts = {}) {
 import { existsSync as existsSync5 } from "fs";
 import { execFileSync } from "child_process";
 import { join as join7, relative as relative4 } from "path";
-function git(args, maxBuffer) {
+function git(args, maxBuffer, cwd) {
   try {
-    return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], ...maxBuffer ? { maxBuffer } : {} });
+    return execFileSync("git", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      ...maxBuffer ? { maxBuffer } : {},
+      ...cwd ? { cwd } : {}
+    });
   } catch {
     return null;
   }
@@ -44523,18 +44528,18 @@ function gitChangedFiles(ref) {
       if (t3) out.add(t3);
     }
   };
-  add2(git(["diff", "--name-only", "--diff-filter=d", base]));
-  add2(git(["diff", "--name-only", "--diff-filter=d", "--cached", base]));
-  add2(git(["ls-files", "--others", "--exclude-standard"]));
+  add2(git(["diff", "--name-only", "--diff-filter=d", base], void 0, repoRoot2));
+  add2(git(["diff", "--name-only", "--diff-filter=d", "--cached", base], void 0, repoRoot2));
+  add2(git(["ls-files", "--others", "--exclude-standard"], void 0, repoRoot2));
   const cwd = process.cwd();
   return [...out].map((p2) => relative4(cwd, join7(repoRoot2, p2)));
 }
 function gitStagedFiles() {
   const top = git(["rev-parse", "--show-toplevel"]);
   if (top === null) return null;
-  const out = git(["diff", "--cached", "--name-only", "--diff-filter=d"]);
-  if (out === null) return null;
   const repoRoot2 = top.trim();
+  const out = git(["diff", "--cached", "--name-only", "--diff-filter=d"], void 0, repoRoot2);
+  if (out === null) return null;
   const cwd = process.cwd();
   return out.split("\n").map((s2) => s2.trim()).filter(Boolean).map((p2) => relative4(cwd, join7(repoRoot2, p2)));
 }
