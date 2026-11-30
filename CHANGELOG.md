@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here, generated automatically from the Conventional Commits by semantic-release.
 
+## [9.7.1](https://github.com/SocialGouv/ultra11y/compare/v9.7.0...v9.7.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **audit:** find untracked files when --since/--changed runs from a package subdirectory ([#241](https://github.com/SocialGouv/ultra11y/issues/241)) ([2f06b36](https://github.com/SocialGouv/ultra11y/commit/2f06b36ad5556488d38497bbcec80af125fd9142))
+
 # [9.7.0](https://github.com/SocialGouv/ultra11y/compare/v9.6.6...v9.7.0) (2026-11-30)
 
 
